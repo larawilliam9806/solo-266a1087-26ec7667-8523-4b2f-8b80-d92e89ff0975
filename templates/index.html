@@ -10,10 +10,11 @@
 <header>
   <h1>每轮预算：读提示 / 生成 token 分配</h1>
   <p class="sub">
-    固定权重自回归模型（vocab {{ vocab }}，上下文 {{ max_ctx }}）。提示按轮读取；
-    读完后<strong>下一轮起</strong>每轮生成 1 个 token。读提示与生成共用每轮预算；
-    预算不足以推进<strong>全部</strong>未完成会话时，整轮拒绝，进度与输出保留。
-    最多 {{ max_sessions }} 条会话。
+    固定权重自回归模型（vocab {{ vocab }}，上下文 {{ max_ctx }}）。主/备模型结构相同、
+    各用一套固定权重。提示按轮读取；读完后<strong>下一轮起</strong>每轮生成 1 个 token。
+    读提示与生成共用每轮预算；预算不足以推进<strong>全部</strong>未完成会话时，整轮拒绝，
+    进度与输出保留。最多 {{ max_sessions }} 条会话。主模型故障后退出在线调度，备用模型接手
+    新会话与尚未出词的会话；已出词未完成的会话标记中断、保留原输出。
   </p>
 </header>
 
@@ -46,13 +47,21 @@
       <button type="submit">设置预算</button>
     </form>
     <p class="hint" id="budget-msg"></p>
+
+    <h2>3 · 主模型故障转接</h2>
+    <div id="model-status" class="model-status"></div>
+    <div class="actions">
+      <button id="arm-fault" type="button">让主模型下一次生成报错</button>
+      <button id="disarm-fault" type="button" class="secondary">取消故障设置</button>
+    </div>
+    <p class="hint" id="fault-msg"></p>
   </section>
 
   <section class="panel" id="plan-panel">
-    <h2>3 · 下一轮计划</h2>
+    <h2>4 · 下一轮计划</h2>
     <p class="muted" id="plan-summary">（尚无会话）</p>
     <table id="plan-table">
-      <thead><tr><th>会话</th><th>本轮读提示</th><th>本轮生成</th><th>合计</th></tr></thead>
+      <thead><tr><th>会话</th><th>模型</th><th>本轮读提示</th><th>本轮生成</th><th>合计</th></tr></thead>
       <tbody></tbody>
     </table>
     <div class="actions">
@@ -64,14 +73,16 @@
 </main>
 
 <section class="panel wide">
-  <h2>会话状态（逐轮用量）</h2>
+  <h2>会话状态（逐轮用量与生成尝试）</h2>
   <p class="muted">
-    每个会话的“读 / 生成”按轮记录；<code>首个输出轮次</code> 指第一次真正生成
-    token 的轮次。结束后可对照独立贪心解码。
+    每个会话的“读 / 生成”按轮记录；<code>生成尝试</code> 逐次列出所用模型与成败
+    （失败也占一个额度，重试在下一获准轮次再占一个）。<code>首个输出轮次</code> 指
+    第一次真正生成 token 的轮次。中断会话保留主模型已出的输出，退出调度。结束后按实际
+    出词的模型对照独立贪心解码。
   </p>
   <div id="sessions"></div>
   <div class="actions">
-    <button id="verify">核对全部续写（与独立贪心解码）</button>
+    <button id="verify">核对全部续写（按实际出词模型独立贪心解码）</button>
   </div>
   <p class="hint" id="verify-msg"></p>
 </section>

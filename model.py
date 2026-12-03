@@ -26,10 +26,22 @@ D_HEAD = D_MODEL // N_HEADS
 D_FF = 64
 MAX_CTX = 96        # longest prompt + continuation we support
 SEED = 20261202
+# The standby model keeps the exact same architecture but uses a different
+# fixed weight set, so primary/backup greedy outputs genuinely differ.
+BACKUP_SEED = 20261203
 
 BOS = VOCAB - 2     # 62
 EOS = VOCAB - 1     # 63
 SPECIAL_TOKENS = (BOS, EOS)   # never produced by greedy decoding
+
+# Canonical model names / labels shared by the scheduler, API and UI.
+PRIMARY_NAME = "primary"
+BACKUP_NAME = "backup"
+MODEL_LABELS = {PRIMARY_NAME: "主模型", BACKUP_NAME: "备用模型"}
+
+
+class ModelError(RuntimeError):
+    """Raised when an online model fails while producing a token."""
 
 
 def _gelu(x: np.ndarray) -> np.ndarray:
@@ -146,8 +158,79 @@ TOKEN_CHARS[BOS] = "<BOS>"
 TOKEN_CHARS[EOS] = "<EOS>"
 
 MODEL = ToyLM()
+BACKUP_MODEL = ToyLM(seed=BACKUP_SEED)
+
+
+class ModelService:
+    """Primary/standby model registry with one-shot primary fault injection.
+
+    The standby model has the same architecture and decoding rule as the
+    primary but a different fixed weight set.  The operator can *arm* the
+    primary so that its **next** generation call raises ``ModelError``; that
+    failed call also takes the primary out of the online schedule, after which
+    only the standby accepts generation work.
+    """
+
+    def __init__(self) -> None:
+        self._models = {PRIMARY_NAME: MODEL, BACKUP_NAME: BACKUP_MODEL}
+        self.online = {PRIMARY_NAME: True, BACKUP_NAME: True}
+        self.armed = False
+        self.failed_round: int | None = None
+
+    def reset(self) -> None:
+        self.online = {PRIMARY_NAME: True, BACKUP_NAME: True}
+        self.armed = False
+        self.failed_round = None
+
+    def arm_fault(self) -> None:
+        """Make the primary's next generation fail (one shot)."""
+        if not self.online[PRIMARY_NAME]:
+            raise ModelError("主模型已下线，无法再次设置故障")
+        self.armed = True
+
+    def disarm_fault(self) -> None:
+        if not self.online[PRIMARY_NAME]:
+            raise ModelError("主模型已下线，无法取消故障设置")
+        self.armed = False
+
+    def greedy_next(self, name: str, ids: list[int], round_no: int) -> int:
+        """One generation attempt on the named model.
+
+        A failed attempt raises ``ModelError``; the caller is responsible for
+        the round-level bookkeeping (the attempt still spends its quota).
+        """
+        model = self._models[name]
+        if name == PRIMARY_NAME and self.armed:
+            # One-shot fault: the very next primary generation errors and the
+            # primary leaves the online schedule immediately.
+            self.armed = False
+            self.online[PRIMARY_NAME] = False
+            self.failed_round = round_no
+            raise ModelError(
+                f"第 {round_no} 轮主模型生成报错（模拟故障），主模型退出在线调度")
+        if not self.online[name]:
+            raise ModelError(f"{MODEL_LABELS.get(name, name)}已离线，无法生成")
+        return model.greedy_next(ids)
+
+    def state(self) -> dict:
+        return {
+            "models": {
+                name: {
+                    "name": name,
+                    "label": MODEL_LABELS[name],
+                    "seed": self._models[name].seed,
+                    "online": self.online[name],
+                }
+                for name in (PRIMARY_NAME, BACKUP_NAME)
+            },
+            "armed": self.armed,
+            "failed_round": self.failed_round,
+            "active": BACKUP_NAME if not self.online[PRIMARY_NAME]
+            else PRIMARY_NAME,
+        }
 
 
 if __name__ == "__main__":
     for prompt in ([5, 12, 33], [1], [0]):
         print(prompt, "->", MODEL.generate_greedy(prompt, 8))
+        print(prompt, "-> backup", BACKUP_MODEL.generate_greedy(prompt, 8))

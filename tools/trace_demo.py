@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from model import BACKUP_MODEL, MODEL  # noqa: E402
 from scheduler import Engine  # noqa: E402
 
 
@@ -24,19 +25,26 @@ def trace(engine: Engine, limit: int = 100, final: bool = True) -> None:
             return
         cells = []
         for s in engine.sessions:
-            u = engine.token_usage[s.sid].get(engine.round, {"read": 0, "gen": 0})
-            tag = " (done)" if s.done else ""
-            cells.append(f"#{s.sid} r{u['read']}/g{u['gen']}{tag}")
-        print(f"round {engine.round}: " + ", ".join(cells))
+            u = engine.token_usage[s.sid].get(
+                engine.round, {"read": 0, "gen": 0, "attempts": []})
+            tag = " (done)" if s.done else (
+                " (interrupted)" if s.interrupted else "")
+            attempt = ""
+            for a in u.get("attempts", []):
+                attempt += f" [{'OK' if a['ok'] else 'FAIL'}:{a['model']}]"
+            cells.append(f"#{s.sid} r{u['read']}/g{u['gen']}{attempt}{tag}")
+        extra = "  FAILOVER" if plan.get("failover") else ""
+        print(f"round {engine.round}: " + ", ".join(cells) + extra)
     if not final:
         return
     print(f"stopped at round {engine.round}")
     for s in engine.sessions:
         usage = engine.token_usage[s.sid]
-        print(f"#{s.sid} prompt={s.prompt_len} out={s.generated} "
-              f"first_round={s.first_output_round} "
+        print(f"#{s.sid} [{s.model_name}] {s.status} prompt={s.prompt_len} "
+              f"out={s.generated} first_round={s.first_output_round} "
               f"read_total={sum(u['read'] for u in usage.values())} "
-              f"gen_total={sum(u['gen'] for u in usage.values())}")
+              f"gen_total={sum(u['gen'] for u in usage.values())} "
+              f"failed_rounds={s.failed_rounds}")
 
 
 if __name__ == "__main__":
@@ -81,3 +89,22 @@ if __name__ == "__main__":
     print("raise budget to 9, run until done:")
     c.set_budget(9)
     trace(c)
+
+    print("\n=== D. primary fault -> standby takeover / interruption ===")
+    d = Engine()
+    d.set_budget(10)
+    d.add_session([7], 5, 1)                        # emits before the fault
+    d.add_session([8, 9], 4, 2)                     # emits before the fault
+    d.add_session([1, 2, 3, 4, 5, 6], 4, 2)         # still reading at the fault
+    d.run_round()                                   # r1 reads
+    d.run_round()                                   # r2 first two emit (primary)
+    print("arm the one-shot primary fault, then run the fault round:")
+    d.arm_primary_fault()
+    trace(d)
+    print("reference check uses the model that actually emitted each session:")
+    for s in d.sessions:
+        ref_model = BACKUP_MODEL if s.model_name == "backup" else MODEL
+        ref = ref_model.generate_greedy(s.prompt, s.n_new)
+        n = min(len(ref), len(s.generated))
+        print(f"#{s.sid} [{s.model_name}] {s.status}: generated={s.generated} "
+              f"reference={ref} prefix_match={s.generated[:n] == ref[:n]}")

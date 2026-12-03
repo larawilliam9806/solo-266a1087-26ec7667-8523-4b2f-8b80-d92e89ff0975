@@ -31,11 +31,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from model import MAX_CTX, MODEL, TOKEN_CHARS
+from model import (BACKUP_NAME, MAX_CTX, MODEL_LABELS, PRIMARY_NAME,
+                   TOKEN_CHARS, ModelError, ModelService)
 
 MAX_SESSIONS = 3
 MAX_BUDGET = 10_000
 MAX_READ_CHUNK = 32
+
+# Session lifecycle:
+#   waiting      prompt still being read
+#   active       prompt read, generating one token per round
+#   done         full continuation produced
+#   interrupted  primary produced some output, then failed mid-continuation;
+#                the existing output is preserved and the session leaves the
+#                online schedule (the standby does not take it over)
+TERMINAL_STATUSES = ("done", "interrupted")
 
 
 class SessionError(ValueError):
@@ -65,8 +75,15 @@ class Session:
     read_pos: int = 0              # prompt tokens consumed so far
     generated: list[int] = field(default_factory=list)
     first_output_round: int | None = None
-    status: str = "waiting"        # waiting -> active -> done
+    status: str = "waiting"        # waiting -> active -> done / interrupted
     last_round: dict[str, Any] | None = None
+    # Model that owns this session's generation.  Sessions created while the
+    # primary is online start on it; zero-output sessions are reassigned to the
+    # standby when the primary fails.  A session that already emitted primary
+    # tokens is instead marked interrupted and keeps this value as "primary".
+    model_name: str = PRIMARY_NAME
+    # Rounds in which the primary failed while serving this session.
+    failed_rounds: list[int] = field(default_factory=list)
 
     # ------------------------------------------------------------- derived
     @property
@@ -79,7 +96,12 @@ class Session:
 
     @property
     def done(self) -> bool:
-        return self.prompt_done and len(self.generated) >= self.n_new
+        return (self.status != "interrupted"
+                and self.prompt_done and len(self.generated) >= self.n_new)
+
+    @property
+    def interrupted(self) -> bool:
+        return self.status == "interrupted"
 
     @property
     def context(self) -> list[int]:
@@ -92,7 +114,7 @@ class Session:
 
     def mandatory_work(self) -> dict[str, int]:
         """Tokens this session must spend in a round to keep the semantics."""
-        if self.done:
+        if self.done or self.interrupted:
             return {"read": 0, "gen": 0}
         read = 0 if self.prompt_done else min(
             self.read_chunk, self.prompt_len - self.read_pos)
@@ -116,6 +138,9 @@ class Session:
             "last_round": self.last_round,
             "context": self.context,
             "total_tokens": self.total_tokens,
+            "model": self.model_name,
+            "model_label": MODEL_LABELS.get(self.model_name, self.model_name),
+            "failed_rounds": list(self.failed_rounds),
         }
 
 
@@ -126,13 +151,14 @@ class Engine:
         self.sessions: list[Session] = []
         self.round = 0
         self.budget = 8                 # default per-round budget
-        self.token_usage: dict[int, dict[int, dict[str, int]]] = {}
+        self.token_usage: dict[int, dict[int, dict[str, Any]]] = {}
         self.event_log: list[dict[str, Any]] = []
         self._next_sid = 1
+        self.models = ModelService()
 
     # ------------------------------------------------------------ creation
     def add_session(self, prompt, n_new, read_chunk) -> Session:
-        running = [s for s in self.sessions if not s.done]
+        running = [s for s in self.sessions if not s.done and not s.interrupted]
         if len(running) >= MAX_SESSIONS:
             raise SessionError(
                 f"最多同时 {MAX_SESSIONS} 条未完成会话（当前 {len(running)} 条；"
@@ -161,12 +187,16 @@ class Engine:
 
         sid = self._next_sid
         self._next_sid += 1
+        # New sessions go straight to the standby once the primary is offline.
+        model_name = (PRIMARY_NAME if self.models.online[PRIMARY_NAME]
+                      else BACKUP_NAME)
         sess = Session(sid=sid, prompt=prompt_ids, n_new=n_new_i,
                        read_chunk=chunk_i,
-                       status="waiting" if prompt_ids else "active")
+                       status="waiting" if prompt_ids else "active",
+                       model_name=model_name)
         self.sessions.append(sess)
         self._log("add", sid=sid, prompt_len=len(prompt_ids),
-                  n_new=n_new_i, read_chunk=chunk_i)
+                  n_new=n_new_i, read_chunk=chunk_i, model=model_name)
         return sess
 
     def remove_session(self, sid: int) -> None:
@@ -183,6 +213,21 @@ class Engine:
         self.token_usage.clear()
         self.event_log.clear()
         self._next_sid = 1
+        self.models.reset()
+
+    # -------------------------------------------------------- model fault
+    def arm_primary_fault(self) -> None:
+        """Arm the one-shot primary fault for its next generation."""
+        if not self.models.online[PRIMARY_NAME]:
+            raise SessionError("主模型已下线（故障已发生），无法再次设置")
+        self.models.arm_fault()
+        self._log("fault_arm")
+
+    def disarm_primary_fault(self) -> None:
+        if not self.models.online[PRIMARY_NAME]:
+            raise SessionError("主模型已下线（故障已发生），无法取消设置")
+        self.models.disarm_fault()
+        self._log("fault_disarm")
 
     def set_budget(self, budget) -> int:
         budget_i = _as_int(budget, "每轮预算")
@@ -193,12 +238,16 @@ class Engine:
 
     # --------------------------------------------------------------- round
     def pending_sessions(self) -> list[Session]:
-        return [s for s in self.sessions if not s.done]
+        return [s for s in self.sessions if not s.done and not s.interrupted]
 
     def plan_round(self) -> dict[str, Any]:
         """Compute, without applying, what the next round would do."""
         pending = self.pending_sessions()
-        per = {s.sid: s.mandatory_work() for s in pending}
+        per: dict[int, dict[str, int]] = {}
+        models: dict[int, str] = {}
+        for s in pending:
+            per[s.sid] = s.mandatory_work()
+            models[s.sid] = s.model_name
         needed = sum(w["read"] + w["gen"] for w in per.values())
         accepted = needed <= self.budget
         return {
@@ -206,10 +255,12 @@ class Engine:
             "budget": self.budget,
             "pending": [s.sid for s in pending],
             "per_session": per,
+            "per_session_model": models,
             "needed": needed,
             "accepted": accepted,
             "shortfall": max(0, needed - self.budget),
             "next_round": self.round + 1 if accepted else self.round,
+            "primary_armed": self.models.armed,
         }
 
     def run_round(self) -> dict[str, Any]:
@@ -235,35 +286,106 @@ class Engine:
         plan["reason"] = "ok"
         self.round += 1
         r = self.round
+        failover_happened = False
+        failover_detail: dict[str, Any] = {}
+        # Snapshot at round start: a session is "already emitting" if it has
+        # produced output before this round began.  Failover routing is decided
+        # from this snapshot (not from the in-round, possibly failed attempt):
+        # emitting-but-unfinished sessions are interrupted, zero-output
+        # sessions are handed to the standby.
+        had_output = {s.sid: bool(s.generated) for s in self.sessions}
 
         for s in self.sessions:
-            if s.done:
+            if s.done or s.interrupted:
                 continue
             work = plan["per_session"].get(s.sid, {"read": 0, "gen": 0})
             read = work["read"]
             gen = work["gen"]
+            attempts: list[dict[str, Any]] = []
 
             if read:
                 # Reading only advances the prompt cursor; the prompt is fully
-                # read before any token is generated.
+                # read before any token is generated, and never calls a model.
                 s.read_pos += read
             if gen:
                 if len(s.context) >= MAX_CTX:
                     gen = 0
                 else:
-                    tok = MODEL.greedy_next(s.context)
-                    s.generated.append(tok)
-                    if s.first_output_round is None:
-                        s.first_output_round = r
+                    # Each generation attempt spends one unit of the round
+                    # budget, whether it succeeds or fails.
+                    try:
+                        tok = self.models.greedy_next(s.model_name, s.context, r)
+                        s.generated.append(tok)
+                        attempts.append({"model": s.model_name,
+                                         "ok": True, "token": tok})
+                        if s.first_output_round is None:
+                            s.first_output_round = r
+                    except ModelError as exc:
+                        attempts.append({"model": s.model_name,
+                                         "ok": False, "token": None,
+                                         "error": str(exc)})
+                        gen = 0
+                        s.failed_rounds.append(r)
+                        failover_happened = True
+                        failover_detail.setdefault("errors", []).append(
+                            {"sid": s.sid, "model": s.model_name,
+                             "error": str(exc)})
 
-            s.last_round = {"round": r, "read": read, "gen": gen}
-            self.token_usage.setdefault(s.sid, {})[r] = {"read": read, "gen": gen}
+            s.last_round = {
+                "round": r, "read": read, "gen": gen, "model": s.model_name,
+                "attempts": attempts,
+            }
+            self.token_usage.setdefault(s.sid, {})[r] = {
+                "read": read, "gen": gen, "model": s.model_name,
+                "attempts": attempts,
+            }
             s.status = "done" if s.done else (
                 "active" if s.prompt_done else "waiting")
 
+        if failover_happened:
+            self._apply_failover(r, failover_detail, had_output)
+            plan["failover"] = failover_detail
+            plan["reason"] = "failover"
+        else:
+            plan["failover"] = None
+
         self._log("run", round=r, budget=self.budget,
-                  per_session=plan["per_session"], total=plan["needed"])
+                  per_session=plan["per_session"], total=plan["needed"],
+                  failover=failover_happened)
         return plan
+
+    def _apply_failover(self, r: int, detail: dict[str, Any],
+                        had_output: dict[int, bool]) -> None:
+        """Reassign zero-output sessions to the standby; interrupt the rest.
+
+        The primary is already offline.  Routing uses the round-start snapshot
+        ``had_output``: a primary-owned session that had already produced output
+        keeps that output and is marked ``interrupted`` (the standby never
+        continues another model's partial output; this includes a session whose
+        in-round primary attempt failed).  Every primary-owned session with no
+        output at round start — including sessions still reading their prompt —
+        is handed to the standby and keeps advancing; prompt reading continues
+        normally and its first token is produced no later than the next
+        accepted round.
+        """
+        reassigned, interrupted = [], []
+        for s in self.sessions:
+            if s.interrupted or s.done or s.model_name != PRIMARY_NAME:
+                continue
+            if had_output.get(s.sid, bool(s.generated)):
+                s.status = "interrupted"
+                interrupted.append(s.sid)
+            else:
+                s.model_name = BACKUP_NAME
+                reassigned.append(s.sid)
+        detail.update({
+            "round": r,
+            "failed_round": self.models.failed_round,
+            "reassigned_to_backup": reassigned,
+            "interrupted": interrupted,
+        })
+        self._log("failover", round=r, reassigned=reassigned,
+                  interrupted=interrupted)
 
     # -------------------------------------------------------------- helpers
     def _log(self, event: str, **kw) -> None:
@@ -283,4 +405,5 @@ class Engine:
             "token_usage": {str(k): v for k, v in self.token_usage.items()},
             "plan": self.plan_round() if self.sessions else None,
             "events": self.event_log[-40:],
+            "models": self.models.state(),
         }
