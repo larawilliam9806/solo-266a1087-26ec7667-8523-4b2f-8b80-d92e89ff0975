@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>每轮预算 · 读提示与续写调度</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>每轮预算：读提示 / 生成 token 分配</h1>
+  <p class="sub">
+    固定权重自回归模型（vocab {{ vocab }}，上下文 {{ max_ctx }}）。提示按轮读取；
+    读完后<strong>下一轮起</strong>每轮生成 1 个 token。读提示与生成共用每轮预算；
+    预算不足以推进<strong>全部</strong>未完成会话时，整轮拒绝，进度与输出保留。
+    最多 {{ max_sessions }} 条会话。
+  </p>
+</header>
+
+<main>
+  <section class="panel" id="form-panel">
+    <h2>1 · 提交会话</h2>
+    <form id="session-form">
+      <label>提示 token ID（0..61，逗号/空格分隔）
+        <input name="prompt" id="prompt" required
+               placeholder="例如 5, 12, 33, 1, 40">
+      </label>
+      <label>续写长度（生成 token 数）
+        <input name="n_new" id="n_new" type="number" min="1" value="6" required>
+      </label>
+      <label>每轮读提示 token 上限
+        <input name="read_chunk" id="read_chunk" type="number" min="1"
+               max="{{ max_read_chunk }}" value="3" required>
+      </label>
+      <button type="submit">提交会话</button>
+      <button type="button" id="reset" class="secondary">重置全部</button>
+      <p class="hint" id="form-msg"></p>
+    </form>
+
+    <h2>2 · 每轮预算</h2>
+    <form id="budget-form" class="inline">
+      <label>每轮 token 预算（1..{{ max_budget }}）
+        <input name="budget" id="budget" type="number" min="1"
+               max="{{ max_budget }}" value="8" required>
+      </label>
+      <button type="submit">设置预算</button>
+    </form>
+    <p class="hint" id="budget-msg"></p>
+  </section>
+
+  <section class="panel" id="plan-panel">
+    <h2>3 · 下一轮计划</h2>
+    <p class="muted" id="plan-summary">（尚无会话）</p>
+    <table id="plan-table">
+      <thead><tr><th>会话</th><th>本轮读提示</th><th>本轮生成</th><th>合计</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="actions">
+      <button id="run-round">运行一轮</button>
+      <button id="run-until" class="secondary">连续运行直到被拒</button>
+    </div>
+    <p class="hint" id="round-msg"></p>
+  </section>
+</main>
+
+<section class="panel wide">
+  <h2>会话状态（逐轮用量）</h2>
+  <p class="muted">
+    每个会话的“读 / 生成”按轮记录；<code>首个输出轮次</code> 指第一次真正生成
+    token 的轮次。结束后可对照独立贪心解码。
+  </p>
+  <div id="sessions"></div>
+  <div class="actions">
+    <button id="verify">核对全部续写（与独立贪心解码）</button>
+  </div>
+  <p class="hint" id="verify-msg"></p>
+</section>
+
+<section class="panel wide">
+  <h2>事件日志</h2>
+  <pre id="events" class="log"></pre>
+</section>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
